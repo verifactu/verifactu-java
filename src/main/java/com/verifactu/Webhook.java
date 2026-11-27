@@ -38,6 +38,7 @@ public final class Webhook {
      * @throws VerifactuException.SignatureException if the signature is missing, malformed, stale or wrong
      */
     public static Map<String, Object> verify(byte[] body, String header, String secret, long tolerance, long now) {
+        if (secret == null || secret.isEmpty()) throw new VerifactuException.SignatureException("missing webhook secret");
         if (header == null || header.isEmpty()) throw new VerifactuException.SignatureException("missing signature header");
         Long t = null;
         List<String> sigs = new ArrayList<>();

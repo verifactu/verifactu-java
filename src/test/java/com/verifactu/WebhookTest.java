@@ -62,4 +62,12 @@ class WebhookTest {
         String h = v.get("header").asText() + ",v1=deadbeef";
         assertNotNull(Webhook.verify(bytes("body"), h, v.get("secret").asText(), 300, v.get("t").asLong()));
     }
+
+    @Test
+    void missingOrEmptySecretIsRejected() {
+        for (String secret : new String[] {null, ""}) {
+            assertThrows(VerifactuException.SignatureException.class, () -> Webhook.verify(bytes("body"),
+                v.get("header").asText(), secret, 300, v.get("t").asLong()));
+        }
+    }
 }
