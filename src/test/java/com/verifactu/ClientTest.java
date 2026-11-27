@@ -119,11 +119,13 @@ class ClientTest {
 
     @Test
     void retryDecisionAndRetryAfterParsing() {
-        assertTrue(Client.shouldRetry(429));
-        assertTrue(Client.shouldRetry(503));
-        assertFalse(Client.shouldRetry(500));
-        assertFalse(Client.shouldRetry(400));
-        assertFalse(Client.shouldRetry(404));
+        assertTrue(Client.shouldRetry(429, ""));
+        assertTrue(Client.shouldRetry(503, ""));
+        assertTrue(Client.shouldRetry(409, "vf.idempotency.in_progress"));
+        assertFalse(Client.shouldRetry(409, "vf.record.already_exists"));
+        assertFalse(Client.shouldRetry(500, ""));
+        assertFalse(Client.shouldRetry(400, ""));
+        assertFalse(Client.shouldRetry(404, ""));
         assertEquals(2.0, Client.parseRetryAfter("2"));
         assertEquals(0.0, Client.parseRetryAfter("0"));
         assertNull(Client.parseRetryAfter(null));
@@ -198,5 +200,71 @@ class ClientTest {
     void missingKeyIsRejected() {
         // Only meaningful when the variable is not set in the environment.
         if (System.getenv("VERIFACTU_API_KEY") == null) assertThrows(IllegalArgumentException.class, Client::new);
+    }
+
+    @Test
+    void invalidPathIdsAreRejectedBeforeAnyRequest() throws Exception {
+        Client c = start(n -> new Reply(200, "{}"), 2);
+        for (String bad : new String[] {null, "", ".", ".."}) {
+            assertThrows(IllegalArgumentException.class, () -> c.getIssuer(bad));
+            assertThrows(IllegalArgumentException.class, () -> c.updateIssuer(bad, map()));
+            assertThrows(IllegalArgumentException.class, () -> c.createRecords(bad, map()));
+            assertThrows(IllegalArgumentException.class, () -> c.listRecords(bad, null));
+            assertThrows(IllegalArgumentException.class, () -> c.iterRecords(bad, null));
+            assertThrows(IllegalArgumentException.class, () -> c.getRecord(bad));
+            assertThrows(IllegalArgumentException.class, () -> c.deleteWebhook(bad));
+            assertThrows(IllegalArgumentException.class, () -> c.listDeliveries(bad, null));
+            assertThrows(IllegalArgumentException.class, () -> c.iterDeliveries(bad, null));
+            assertThrows(IllegalArgumentException.class, () -> c.redeliver(bad));
+        }
+        assertEquals(0, seen.size());
+    }
+
+    @Test
+    void pathIdIsPercentEncodedAsOneSegment() throws Exception {
+        Client c = start(n -> new Reply(200, "{}"), 0);
+        c.getIssuer("a/b c?d#e%f+g");
+        assertEquals("/v1/issuers/a%2Fb%20c%3Fd%23e%25f%2Bg", seen.get(0).uri);
+    }
+
+    @Test
+    void idempotencyInProgressIsRetriedWithTheSameKey() throws Exception {
+        Client c = start(n -> n == 1 ? new Reply(409, "{\"code\":\"vf.idempotency.in_progress\"}").header("Retry-After", "0")
+            : new Reply(201, "{\"id\":\"iss_1\"}"), 2);
+        assertEquals("iss_1", c.createIssuer(map("nif", "1")).get("id"));
+        assertEquals(2, seen.size());
+        assertEquals(seen.get(0).headers.getFirst("Idempotency-Key"), seen.get(1).headers.getFirst("Idempotency-Key"));
+    }
+
+    @Test
+    void otherConflictsAreNotRetried() throws Exception {
+        Client c = start(n -> new Reply(409, "{\"code\":\"vf.record.already_exists\"}"), 2);
+        assertThrows(ApiException.ConflictException.class, () -> c.createIssuer(map("nif", "1")));
+        assertEquals(1, seen.size());
+    }
+
+    @Test
+    void requestsDoNotAskForAnH2cUpgrade() throws Exception {
+        Client c = start(n -> new Reply(201, "{}"), 0);
+        c.createIssuer(map("nif", "1"));
+        assertNull(seen.get(0).headers.getFirst("Upgrade"));
+        assertNull(seen.get(0).headers.getFirst("HTTP2-Settings"));
+    }
+
+    @Test
+    void deleteNotFoundAfterATimedOutAttemptCountsAsDeleted() throws Exception {
+        Client slow = start(n -> {
+            if (n == 1) { try { Thread.sleep(1000); } catch (InterruptedException e) { Thread.currentThread().interrupt(); } }
+            return new Reply(404, "{\"code\":\"vf.resource.not_found\"}");
+        }, 2);
+        Client c = new Client("k", "http://127.0.0.1:" + server.getAddress().getPort(), Duration.ofMillis(300), 2);
+        c.deleteWebhook("whk_1");
+        assertEquals(2, seen.size());
+    }
+
+    @Test
+    void deleteNotFoundWithoutANetworkFailureStillRaises() throws Exception {
+        Client c = start(n -> new Reply(404, "{\"code\":\"vf.resource.not_found\"}"), 2);
+        assertThrows(ApiException.NotFoundException.class, () -> c.deleteWebhook("whk_1"));
     }
 }

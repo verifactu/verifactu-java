@@ -57,6 +57,7 @@ Map<String, Object> result = client.createRecords((String) issuer.get("id"), Map
         "issue_date", "2026-11-27",
         "invoice_type", "F1",
         "description", "Venta de material de oficina",
+        "recipients", List.of(Map.of("name", "Cliente Ejemplo SL", "nif", "89890002E")),
         "lines", List.of(Map.of("regime_key", "01", "qualification", "S1", "tax_rate", "21", "base", "100.00")),
         "total_tax_amount", "21.00",
         "total_amount", "121.00"))));
@@ -105,8 +106,13 @@ try {
 
 ## Retries and idempotency
 
-The client retries on 429, 503 and on network errors, at most `maxRetries` times. It waits `Retry-After` seconds
-(at most 60) if the header is present, else 0.5 s, 1 s, 2 s... with jitter. Other 4xx and 500 are never retried.
+The client retries on 429, 503, 409 with code `vf.idempotency.in_progress` (the first attempt with that key is still
+running; the retry reuses the key) and on network errors, at most `maxRetries` times. It waits `Retry-After` seconds
+(at most 60) if the header is present, else 0.5 s, 1 s, 2 s... with jitter. Other 4xx and 500 are never retried. If a `deleteWebhook` attempt fails at the network level and a retry gets
+404, the delete is treated as done and the call returns normally.
+
+Path ids are percent-encoded as one segment; an empty id, `.` or `..` throws `IllegalArgumentException` before any
+request.
 
 Every POST sends an `Idempotency-Key`. Pass your own as the last argument (`createRecords(id, body, "order-5531")`),
 or the client generates a UUID once per call and reuses it on every retry. After a call,

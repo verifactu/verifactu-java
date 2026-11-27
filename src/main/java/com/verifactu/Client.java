@@ -48,7 +48,7 @@ public class Client {
      * @param apiKey     the key; if null or empty, {@code VERIFACTU_API_KEY} is read
      * @param baseUrl    without {@code /v1}; null for the default
      * @param timeout    per attempt; null for 30 s
-     * @param maxRetries retries after the first attempt, on 429, 503 and network errors
+     * @param maxRetries retries after the first attempt, on 429, 503, 409 {@code vf.idempotency.in_progress} and network errors
      */
     public Client(String apiKey, String baseUrl, Duration timeout, int maxRetries) {
         if (apiKey == null || apiKey.isEmpty()) apiKey = System.getenv("VERIFACTU_API_KEY");
@@ -61,7 +61,7 @@ public class Client {
         this.baseUrl = b;
         this.timeout = timeout == null ? Duration.ofSeconds(30) : timeout;
         this.maxRetries = Math.max(0, maxRetries);
-        this.http = HttpClient.newBuilder().connectTimeout(this.timeout).build();
+        this.http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(this.timeout).build();
     }
 
     /** Metadata (status, request id, replayed flag) of the last successful call made by the current thread. */
@@ -85,11 +85,11 @@ public class Client {
     }
 
     public Map<String, Object> getIssuer(String id) {
-        return request("GET", "/v1/issuers/" + enc(id), null, null, null);
+        return request("GET", "/v1/issuers/" + pathId(id), null, null, null);
     }
 
     public Map<String, Object> updateIssuer(String id, Map<String, Object> body) {
-        return request("PATCH", "/v1/issuers/" + enc(id), null, body, null);
+        return request("PATCH", "/v1/issuers/" + pathId(id), null, body, null);
     }
 
     // ---- records
@@ -99,20 +99,20 @@ public class Client {
     }
 
     public Map<String, Object> createRecords(String issuerId, Map<String, Object> body, String idempotencyKey) {
-        return request("POST", "/v1/issuers/" + enc(issuerId) + "/records", null, body, idempotencyKey);
+        return request("POST", "/v1/issuers/" + pathId(issuerId) + "/records", null, body, idempotencyKey);
     }
 
     /** One page. Query keys: invoice_number, issue_date, status, reference, from, to, cursor, limit. */
     public Map<String, Object> listRecords(String issuerId, Map<String, Object> params) {
-        return request("GET", "/v1/issuers/" + enc(issuerId) + "/records", params, null, null);
+        return request("GET", "/v1/issuers/" + pathId(issuerId) + "/records", params, null, null);
     }
 
     public Iterable<Map<String, Object>> iterRecords(String issuerId, Map<String, Object> params) {
-        return paginate("/v1/issuers/" + enc(issuerId) + "/records", params);
+        return paginate("/v1/issuers/" + pathId(issuerId) + "/records", params);
     }
 
     public Map<String, Object> getRecord(String id) {
-        return request("GET", "/v1/records/" + enc(id), null, null, null);
+        return request("GET", "/v1/records/" + pathId(id), null, null, null);
     }
 
     // ---- webhooks
@@ -132,21 +132,21 @@ public class Client {
     }
 
     public void deleteWebhook(String id) {
-        request("DELETE", "/v1/webhooks/" + enc(id), null, null, null);
+        request("DELETE", "/v1/webhooks/" + pathId(id), null, null, null);
     }
 
     public Map<String, Object> listDeliveries(String webhookId, Map<String, Object> params) {
-        return request("GET", "/v1/webhooks/" + enc(webhookId) + "/deliveries", params, null, null);
+        return request("GET", "/v1/webhooks/" + pathId(webhookId) + "/deliveries", params, null, null);
     }
 
     public Iterable<Map<String, Object>> iterDeliveries(String webhookId, Map<String, Object> params) {
-        return paginate("/v1/webhooks/" + enc(webhookId) + "/deliveries", params);
+        return paginate("/v1/webhooks/" + pathId(webhookId) + "/deliveries", params);
     }
 
     public Map<String, Object> redeliver(String deliveryId) { return redeliver(deliveryId, null); }
 
     public Map<String, Object> redeliver(String deliveryId, String idempotencyKey) {
-        return request("POST", "/v1/webhooks/deliveries/" + enc(deliveryId) + "/redeliver", null, null, idempotencyKey);
+        return request("POST", "/v1/webhooks/deliveries/" + pathId(deliveryId) + "/redeliver", null, null, idempotencyKey);
     }
 
     // ---- usage
@@ -192,6 +192,14 @@ public class Client {
 
     // ---- transport
 
+    /** A path id: percent-encoded as one segment; empty, "." and ".." are rejected before any request. */
+    private static String pathId(String s) {
+        if (s == null || s.isEmpty() || s.equals(".") || s.equals("..")) {
+            throw new IllegalArgumentException("invalid id: must be non-empty and not \".\" or \"..\"");
+        }
+        return enc(s);
+    }
+
     private static String enc(String s) {
         return URLEncoder.encode(s, StandardCharsets.UTF_8).replace("+", "%20");
     }
@@ -217,6 +225,7 @@ public class Client {
         if (method.equals("POST")) key = idempotencyKey != null && !idempotencyKey.isEmpty() ? idempotencyKey : UUID.randomUUID().toString();
 
         URI uri = URI.create(baseUrl + path + query(params));
+        boolean networkFailure = false;
         for (int attempt = 0; ; attempt++) {
             HttpRequest.Builder rb = HttpRequest.newBuilder(uri).timeout(timeout)
                 .header("Authorization", "Bearer " + apiKey)
@@ -233,6 +242,7 @@ public class Client {
                 Thread.currentThread().interrupt();
                 throw new VerifactuException.ConnectionException("interrupted", e);
             } catch (IOException e) {
+                networkFailure = true;
                 if (attempt < maxRetries) { sleep(backoff(attempt)); continue; }
                 throw new VerifactuException.ConnectionException("network error: " + e, e);
             }
@@ -251,17 +261,26 @@ public class Client {
                     throw new VerifactuException("invalid JSON in response (HTTP " + status + ")", e);
                 }
             }
-            if (shouldRetry(status) && attempt < maxRetries) {
+            ApiException err = toException(status, res.body(), res.headers().firstValue("X-Request-Id").orElse(null), retryAfter);
+            if (shouldRetry(status, err.getCode()) && attempt < maxRetries) {
                 sleep(retryAfter != null ? Math.min(retryAfter, 60.0) : backoff(attempt));
                 continue;
             }
-            throw toException(status, res.body(), res.headers().firstValue("X-Request-Id").orElse(null), retryAfter);
+            if (method.equals("DELETE") && status == 404 && networkFailure) {
+                // An earlier attempt failed at the network level and may have deleted the resource: the 404 means it worked.
+                last.set(new Response(status, res.headers().firstValue("X-Request-Id").orElse(""), false));
+                return new java.util.LinkedHashMap<>();
+            }
+            throw err;
         }
     }
 
     // ---- helpers (package-private for tests)
 
-    static boolean shouldRetry(int status) { return status == 429 || status == 503; }
+    /** 429, 503, and 409 {@code vf.idempotency.in_progress} (same key: the first attempt is still running). */
+    static boolean shouldRetry(int status, String code) {
+        return status == 429 || status == 503 || (status == 409 && "vf.idempotency.in_progress".equals(code));
+    }
 
     /** Seconds from a {@code Retry-After} header given as delta-seconds; null if absent or not a number. */
     static Double parseRetryAfter(String value) {
