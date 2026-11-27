@@ -61,8 +61,11 @@ public class Client {
         this.baseUrl = b;
         this.timeout = timeout == null ? Duration.ofSeconds(30) : timeout;
         this.maxRetries = Math.max(0, maxRetries);
-        this.http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).connectTimeout(this.timeout).build();
+        this.http = HttpClient.newBuilder().version(HttpClient.Version.HTTP_1_1).followRedirects(HttpClient.Redirect.NEVER).connectTimeout(this.timeout).build();
     }
+
+    /** Never includes the API key. */
+    @Override public String toString() { return "Client{baseUrl=" + baseUrl + "}"; }
 
     /** Metadata (status, request id, replayed flag) of the last successful call made by the current thread. */
     public Response lastResponse() { return last.get(); }

@@ -267,4 +267,22 @@ class ClientTest {
         Client c = start(n -> new Reply(404, "{\"code\":\"vf.resource.not_found\"}"), 2);
         assertThrows(ApiException.NotFoundException.class, () -> c.deleteWebhook("whk_1"));
     }
+
+    @Test
+    void redirectsAreNotFollowedAndToStringHidesTheKey() throws Exception {
+        HttpServer other = HttpServer.create(new InetSocketAddress("127.0.0.1", 0), 0);
+        List<String> hits = new CopyOnWriteArrayList<>();
+        other.createContext("/", ex -> { hits.add(ex.getRequestHeaders().getFirst("Authorization")); ex.sendResponseHeaders(200, -1); ex.close(); });
+        other.start();
+        try {
+            Client c = start(n -> new Reply(302, "").header("Location", "http://127.0.0.1:" + other.getAddress().getPort() + "/x"), 2);
+            ApiException e = assertThrows(ApiException.class, () -> c.listIssuers(null));
+            assertEquals(302, e.getStatus());
+            assertEquals(1, seen.size());
+            assertTrue(hits.isEmpty(), "the key must not reach another host");
+            assertFalse(c.toString().contains("vf_test_key"));
+        } finally {
+            other.stop(0);
+        }
+    }
 }
